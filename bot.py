@@ -2,6 +2,7 @@ import os
 os.environ["OPENAI_AGENTS_DISABLE_TRACING"] = "1"
 
 import asyncio
+import sys
 import ast
 import json
 import re
@@ -17,6 +18,10 @@ from agents.exceptions import MaxTurnsExceeded
 from agents.stream_events import RunItemStreamEvent
 
 load_dotenv()
+
+# Fix Windows console encoding
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 ALLOWED_USERS_FILE = Path(__file__).parent / "allowed_users.txt"
@@ -200,7 +205,7 @@ async def init_agent():
     mcp_server = await create_mcp_server()
     await mcp_server.__aenter__()
     agent = await create_agent(mcp_server)
-    print(f"✅ Агент инициализирован. Модель: {MODEL_NAME}. MAX_TURNS: {MAX_TURNS}")
+    print(f"[OK] Агент инициализирован. Модель: {MODEL_NAME}. MAX_TURNS: {MAX_TURNS}")
 
 
 @dp.message(Command("start"))

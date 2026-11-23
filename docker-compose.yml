@@ -1,11 +1,35 @@
-version: '3.8'
-
 services:
-  bot:
+  vkusvill-bot:
     image: ghcr.io/zhabbar/vkusvill-bot:latest
     container_name: vkusvill-bot
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      - PYTHONUNBUFFERED=1
     volumes:
       - ./allowed_users.txt:/app/allowed_users.txt:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+# Опционально: watchtower для автообновления при пуше в GHCR
+# watchtower:
+#   image: containrrr/watchtower
+#   container_name: watchtower
+#   restart: unless-stopped
+#   volumes:
+#     - /var/run/docker.sock:/var/run/docker.sock
+#   environment:
+#     - WATCHTOWER_CLEANUP=true
+#     - WATCHTOWER_POLL_INTERVAL=300
+#   depends_on:
+#     - vkusvill-bot
