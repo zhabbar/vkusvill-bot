@@ -5,11 +5,37 @@ on:
     branches: [main]
   workflow_dispatch:  # ручной запуск из GitHub UI
 
+# Не запускать два деплоя одновременно: второй ждёт первого
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
+# Нужно для пуша образа в GHCR от имени GITHUB_TOKEN
+permissions:
+  contents: read
+  packages: write
+
 jobs:
+  # 1. Быстрая проверка, что код хотя бы компилируется
+  test:
+    name: Syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compile python sources
+        run: python -m py_compile bot.py config.py agent.py logging_config.py
+
+  # 2. Dепоyl на VPS
   deploy:
     name: Deploy to VPS
+    needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
@@ -45,6 +71,17 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Кладём compose из этого же коммита на VPS — без CDN-рассинхрона
+      - name: Upload docker-compose.yml to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: 22
+          source: docker-compose.yml
+          target: ${{ secrets.VPS_PATH }}
+
       - name: Deploy to VPS via SSH
         uses: appleboy/ssh-action@v1
         with:
@@ -52,28 +89,63 @@ jobs:
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: 22
+          # Останавливаемся на первой же ошибке, а не «доходим до echo»
+          script_stop: true
           script: |
-            cd ${{ secrets.VPS_PATH }}
-            
-            # Скачиваем свежий docker-compose.yml (на случай изменений)
-            curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/docker-compose.yml" -o docker-compose.yml
-            
-            # Логинимся в GHCR для пулла приватного образа
-            echo ${{ secrets.GITHUB_TOKEN }} | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            
-            # Пуллим новый образ
-            docker compose pull
-            
-            # Перезапускаем контейнер
-            docker compose up -d --remove-orphans
-            
-            # Чистим старые образы
-            docker image prune -f
-            
-            echo "✅ Deploy completed!"
+            set -eu
 
-      - name: Notify on failure
+            cd "${{ secrets.VPS_PATH }}"
+
+            if [ ! -f .env ]; then
+              echo "FATAL: .env not found in $(pwd) — секреты должны лежать только на VPS"
+              exit 1
+            fi
+
+            echo "==> Login to GHCR"
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+            echo "==> Pull image"
+            docker compose pull
+
+            echo "==> Recreate container (env_file перечитывается только при recreate)"
+            docker compose up -d --remove-orphans --force-recreate
+
+            echo "==> Wait for healthy (max 90s)"
+            status="unknown"
+            i=0
+            while [ $i -lt 45 ]; do
+              status=$(docker inspect -f '{{.State.Health.Status}}' vkusvill-bot 2>/dev/null || echo "missing")
+              echo "   health: $status"
+              if [ "$status" = "healthy" ]; then break; fi
+              i=$((i + 1))
+              sleep 2
+            done
+
+            if [ "$status" != "healthy" ]; then
+              echo "FATAL: контейнер не стал healthy (status=$status)"
+              docker logs --tail 80 vkusvill-bot || true
+              exit 1
+            fi
+
+            echo "==> Check logs for auth errors"
+            logs=$(docker logs --since 2m vkusvill-bot 2>&1 || true)
+            if echo "$logs" | grep -qE "Unauthorized|AuthenticationError|401"; then
+              echo "FATAL: в логах ошибка авторизации — проверь .env на VPS"
+              echo "$logs" | tail -40
+              exit 1
+            fi
+
+            if ! docker logs --since 2m vkusvill-bot 2>&1 | grep -q "начинаю поллинг"; then
+              echo "FATAL: бот не дошёл до поллинга"
+              docker logs --tail 80 vkusvill-bot || true
+              exit 1
+            fi
+
+            echo "==> Prune old images"
+            docker image prune -f
+
+            echo "Deploy completed successfully"
+
+      - name: Show container state on failure
         if: failure()
-        run: |
-          echo "❌ Deployment failed!"
-          # Можно добавить уведомление в Telegram/Slack здесь
+        run: echo "Deploy failed — смотри лог шага 'Deploy to VPS via SSH' выше"
