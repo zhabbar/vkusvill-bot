@@ -107,6 +107,11 @@ jobs:
             echo "==> Pull image"
             docker compose pull
 
+            # Контейнер мог быть создан из другого каталога/проекта — если оставить,
+            # docker compose up упадёт с "container name is already in use".
+            echo "==> Remove stale container with the same name (if any)"
+            docker rm -f vkusvill-bot >/dev/null 2>&1 || true
+
             echo "==> Recreate container (env_file перечитывается только при recreate)"
             docker compose up -d --remove-orphans --force-recreate
 

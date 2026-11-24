@@ -1,3 +1,7 @@
+# Фиксируем имя проекта, чтобы деплой всегда работал с одним и тем же набором
+# контейнеров и не конфликтовал с ранее созданными из другого каталога.
+name: vkusvill-bot
+
 services:
   vkusvill-bot:
     image: ghcr.io/zhabbar/vkusvill-bot:latest
