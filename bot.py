@@ -52,7 +52,43 @@ def get_allowed_users() -> set[int]:
                     log.warning(f"Некорректный ID в allowed_users.txt: {line!r}")
     except FileNotFoundError:
         log.warning(f"Файл {ALLOWED_USERS_FILE} не найден — доступ запрещён всем")
+    except PermissionError as e:
+        # Без этого бот падал бы на КАЖДОМ сообщении, оставаясь "healthy".
+        log.critical(
+            f"Нет доступа на чтение {ALLOWED_USERS_FILE}: {e}. "
+            f"На хосте выполните: chmod 644 allowed_users.txt"
+        )
+        raise
     return ids
+
+
+def validate_allowed_users_file() -> None:
+    """
+    Проверяем читаемость белого списка при старте.
+
+    Файл монтируется в контейнер (bind mount) и принадлежит root на хосте.
+    Если права 600, процесс под appuser не может его прочитать, и бот
+    ломается на первом же сообщении. Лучше упасть сразу при запуске,
+    чтобы это поймал healthcheck и CI, чем работать "здоровым" и молча
+    отказывать всем.
+    """
+    if not ALLOWED_USERS_FILE.exists():
+        return
+    try:
+        allowed = get_allowed_users()
+    except PermissionError as e:
+        raise RuntimeError(
+            f"{ALLOWED_USERS_FILE} не читается пользователем контейнера ({e}). "
+            f"Исправьте права на хосте: chmod 644 allowed_users.txt"
+        ) from e
+
+    if not allowed:
+        log.warning(
+            f"{ALLOWED_USERS_FILE} не содержит ни одного ID — "
+            f"бот будет отказывать всем пользователям"
+        )
+    else:
+        log.info(f"Белый список: {len(allowed)} пользовател(ь/я), файл доступен на чтение")
 
 
 def human_tool_name(tool_name: str) -> str:
@@ -399,6 +435,9 @@ async def main():
     # а не просто "процесс запущен".
     READY_FILE.parent.mkdir(parents=True, exist_ok=True)
     READY_FILE.unlink(missing_ok=True)
+
+    # Падаем сразу при старте, если белый список недоступен на чтение
+    validate_allowed_users_file()
 
     await init_agent()
     log.info("✅ Бот запущен, начинаю поллинг")

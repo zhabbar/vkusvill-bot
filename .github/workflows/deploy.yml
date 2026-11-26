@@ -194,6 +194,16 @@ jobs:
               exit 1
             fi
 
+            # Bind mount приходит с хоста: если права 600 root:root, процесс под
+            # appuser не прочитает файл и бот будет отказывать на каждом сообщении.
+            echo "==> Assert allowed_users.txt is readable inside the container"
+            if ! docker exec vkusvill-bot cat /app/allowed_users.txt >/dev/null 2>&1; then
+              echo "FATAL: container cannot read /app/allowed_users.txt"
+              echo "       fix on host: chmod 644 $(pwd)/allowed_users.txt"
+              ls -l "$(pwd)/allowed_users.txt" || true
+              exit 1
+            fi
+
             echo "==> Prune old images"
             docker image prune -f
 
