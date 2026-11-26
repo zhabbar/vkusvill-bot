@@ -34,6 +34,9 @@ if not BOT_TOKEN:
 
 ALLOWED_USERS_FILE = Path(__file__).parent / "allowed_users.txt"
 
+# Файл-маркер готовности, который проверяет healthcheck в docker-compose
+READY_FILE = Path(os.getenv("READY_FILE", "/tmp/vkusvill-bot-ready"))
+
 
 def get_allowed_users() -> set[int]:
     ids: set[int] = set()
@@ -390,9 +393,19 @@ async def handle_message(message: types.Message):
 
 async def main():
     log.info("🚀 Запуск VkusVill Bot...")
+
+    # Маркер готовности: его проверяет docker healthcheck. Пока файла нет,
+    # контейнер считается нездоровым — значит бот реально не начал работу,
+    # а не просто "процесс запущен".
+    READY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    READY_FILE.unlink(missing_ok=True)
+
     await init_agent()
     log.info("✅ Бот запущен, начинаю поллинг")
-    
+
+    # Сообщаем docker'у, что агент готов и поллинг стартует
+    READY_FILE.write_text(str(int(time.time())), encoding="utf-8")
+
     # Небольшая пауза перед стартом поллинга, чтобы не попасть в flood control при частых рестартах
     await asyncio.sleep(2)
     

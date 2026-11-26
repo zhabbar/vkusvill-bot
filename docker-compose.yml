@@ -19,11 +19,14 @@ services:
         max-size: "10m"
         max-file: "3"
     healthcheck:
-      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
-      interval: 30s
-      timeout: 10s
+      # Бот сам создаёт этот файл, когда агент готов и поллинг стартует.
+      # Раньше здесь был "python -c sys.exit(0)" — он всегда проходил,
+      # даже если само приложение ещё падало на импорте.
+      test: ["CMD-SHELL", "test -f /tmp/vkusvill-bot-ready"]
+      interval: 10s
+      timeout: 5s
       retries: 3
-      start_period: 30s
+      start_period: 45s
 
 # Опционально: watchtower для автообновления при пуше в GHCR
 # watchtower:
