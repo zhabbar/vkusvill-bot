@@ -2,7 +2,6 @@ import os
 os.environ["OPENAI_AGENTS_DISABLE_TRACING"] = "1"
 
 import asyncio
-import sys
 import ast
 import json
 import re
@@ -11,18 +10,27 @@ from pathlib import Path
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
+from aiogram.enums import ParseMode
+from aiogram.client.default import DefaultBotProperties
 
 from config import create_mcp_server, create_agent, MODEL_NAME, MAX_TURNS
 from agents import Runner
 from agents.exceptions import MaxTurnsExceeded
 from agents.stream_events import RunItemStreamEvent
+from logging_config import setup_logging, get_logger
+
+# Настройка логирования
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+LOG_FILE = os.getenv("LOG_FILE")  # например, /var/log/vkusvill-bot.log
+logger = setup_logging(LOG_LEVEL, LOG_FILE)
+log = get_logger(__name__)
 
 load_dotenv()
-
-# Fix Windows console encoding
-if sys.platform == "win32":
-    sys.stdout.reconfigure(encoding="utf-8")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+
+if not BOT_TOKEN:
+    log.critical("BOT_TOKEN не задан в .env!")
+    raise RuntimeError("BOT_TOKEN не задан в .env!")
 
 ALLOWED_USERS_FILE = Path(__file__).parent / "allowed_users.txt"
 
@@ -38,9 +46,9 @@ def get_allowed_users() -> set[int]:
                 try:
                     ids.add(int(line))
                 except ValueError:
-                    print(f"Некорректный ID в allowed_users.txt: {line!r}")
+                    log.warning(f"Некорректный ID в allowed_users.txt: {line!r}")
     except FileNotFoundError:
-        print(f"Файл {ALLOWED_USERS_FILE} не найден — доступ запрещён всем")
+        log.warning(f"Файл {ALLOWED_USERS_FILE} не найден — доступ запрещён всем")
     return ids
 
 
@@ -124,7 +132,7 @@ def format_tool_output(tool_name: str, output) -> str:
     try:
         data = json.loads(payload_str)
     except json.JSONDecodeError:
-        preview = payload_str[:200].replace("<", "&lt;").replace(">", "&gt;")
+        preview = payload_str[:200].replace("<", "<").replace(">", ">")
         return f"<code>{preview}</code>"
 
     # --- Поиск товаров ---
@@ -164,7 +172,7 @@ def format_tool_output(tool_name: str, output) -> str:
         return f"📋 {item.get('name', '?')} — {price} ₽"
 
     # --- Fallback ---
-    preview = payload_str[:200].replace("<", "&lt;").replace(">", "&gt;")
+    preview = payload_str[:200].replace("<", "<").replace(">", ">")
     return f"<code>{preview}</code>"
 
 
@@ -183,7 +191,7 @@ def clean_broken_html(text: str) -> str:
     # Удаляем остальные теги
     clean = re.sub(r"<[^>]+>", "", clean)
     # Раскодируем HTML-энтити
-    clean = clean.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    clean = clean.replace("<", "<").replace(">", ">").replace("&", "&")
     return clean
 
 
@@ -193,7 +201,11 @@ def truncate(text: str, limit: int = 1500) -> str:
     return text[:limit] + "\n…<обрезано>"
 
 
-bot = Bot(token=BOT_TOKEN)
+# Создаём бота с настройками по умолчанию
+bot = Bot(
+    token=BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+)
 dp = Dispatcher()
 
 mcp_server = None
@@ -202,17 +214,26 @@ agent = None
 
 async def init_agent():
     global mcp_server, agent
-    mcp_server = await create_mcp_server()
-    await mcp_server.__aenter__()
-    agent = await create_agent(mcp_server)
-    print(f"[OK] Агент инициализирован. Модель: {MODEL_NAME}. MAX_TURNS: {MAX_TURNS}")
+    log.info("Инициализация MCP сервера и агента...")
+    try:
+        mcp_server = await create_mcp_server()
+        await mcp_server.__aenter__()
+        agent = await create_agent(mcp_server)
+        log.info(f"✅ Агент инициализирован. Модель: {MODEL_NAME}. MAX_TURNS: {MAX_TURNS}")
+    except Exception as e:
+        log.exception("Ошибка инициализации агента")
+        raise
 
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
-    if message.from_user.id not in get_allowed_users():
+    user_id = message.from_user.id
+    if user_id not in get_allowed_users():
+        log.warning(f"Попытка доступа от неавторизованного пользователя: {user_id}")
         await message.answer("🔒 Извините, бот работает только для избранных пользователей.")
         return
+    
+    log.info(f"Команда /start от пользователя {user_id}")
     short_model = MODEL_NAME.split("/")[-1].replace(":free", "")
     await message.answer(
         f"Привет! Я помогу собрать корзину во ВкусВилле.\n\n"
@@ -225,22 +246,46 @@ async def cmd_start(message: types.Message):
 
 @dp.message(Command("model"))
 async def cmd_model(message: types.Message):
-    if message.from_user.id not in get_allowed_users():
+    user_id = message.from_user.id
+    if user_id not in get_allowed_users():
         await message.answer("🔒 Извините, бот работает только для избранных пользователей.")
         return
     await message.answer(f"🤖 Активная модель:\n<code>{MODEL_NAME}</code>", parse_mode="HTML")
 
 
+@dp.message(Command("logs"))
+async def cmd_logs(message: types.Message):
+    """Показать последние логи (только для админов)"""
+    user_id = message.from_user.id
+    if user_id not in get_allowed_users():
+        await message.answer("🔒 Нет доступа.")
+        return
+    
+    if LOG_FILE and Path(LOG_FILE).exists():
+        try:
+            with open(LOG_FILE, "r", encoding="utf-8") as f:
+                lines = f.readlines()[-50:]  # последние 50 строк
+            await message.answer(f"<pre>{''.join(lines)}</pre>", parse_mode="HTML")
+        except Exception as e:
+            await message.answer(f"Ошибка чтения логов: {e}")
+    else:
+        await message.answer("Логи в файл не настроены (LOG_FILE).")
+
+
 @dp.message()
 async def handle_message(message: types.Message):
-    if message.from_user.id not in get_allowed_users():
+    user_id = message.from_user.id
+    if user_id not in get_allowed_users():
+        log.warning(f"Сообщение от неавторизованного пользователя {user_id}: {message.text[:50]}")
         await message.answer("🔒 Извините, бот работает только для избранных пользователей.")
         return
 
     if agent is None:
+        log.warning("Агент ещё не готов")
         await message.answer("Агент ещё не готов, попробуйте через минуту.")
         return
 
+    log.info(f"Новое сообщение от {user_id}: {message.text[:100]}")
     short_model = MODEL_NAME.split("/")[-1].replace(":free", "")
     start_time = time.time()
 
@@ -311,7 +356,7 @@ async def handle_message(message: types.Message):
                     disable_web_page_preview=False,
                 )
             except Exception as send_error:
-                print(f"HTML parse failed, cleaning: {send_error}")
+                log.warning(f"HTML parse failed, cleaning: {send_error}")
                 # Очищаем от сломанных тегов и отправляем как plain text
                 clean = clean_broken_html(truncate(final_output))
                 await message.answer(
@@ -319,6 +364,7 @@ async def handle_message(message: types.Message):
                     disable_web_page_preview=False,
                 )
         else:
+            log.warning(f"Пустой финальный ответ для пользователя {user_id}")
             await message.answer(
                 "⚠️ Финальный ответ пустой. Возможно, модель ушла в цикл "
                 "или превысила лимит шагов."
@@ -326,6 +372,7 @@ async def handle_message(message: types.Message):
 
     except MaxTurnsExceeded:
         elapsed = int(time.time() - start_time)
+        log.warning(f"Превышен лимит шагов для пользователя {user_id} за {elapsed} сек")
         await message.answer(
             f"⏱ <b>Превышен лимит шагов ({elapsed} сек).</b>\n"
             f"Лимит: {MAX_TURNS}. Модель зациклилась. Попробуйте назвать "
@@ -334,17 +381,45 @@ async def handle_message(message: types.Message):
         )
     except Exception as e:
         elapsed = int(time.time() - start_time)
+        log.exception(f"Ошибка при обработке сообщения от {user_id} за {elapsed} сек")
         await message.answer(
-            f"❌ <b>Ошибка через {elapsed} сек:</b>\n<code>{e}</code>",
+            f"❌ <b>Ошибка через {elapsed} сек:</b>\n<code>{type(e).__name__}: {e}</code>",
             parse_mode="HTML",
         )
-        print(f"Ошибка: {e}")
 
 
 async def main():
+    log.info("🚀 Запуск VkusVill Bot...")
     await init_agent()
-    await dp.start_polling(bot)
+    log.info("✅ Бот запущен, начинаю поллинг")
+    
+    # Небольшая пауза перед стартом поллинга, чтобы не попасть в flood control при частых рестартах
+    await asyncio.sleep(2)
+    
+    # Polling с обработкой flood control
+    while True:
+        try:
+            await dp.start_polling(bot)
+        except Exception as e:
+            # Если это flood control - ждём и пробуем снова
+            from aiogram.exceptions import TelegramRetryAfter
+            if isinstance(e, TelegramRetryAfter):
+                retry_after = e.retry_after
+                log.warning(f"Flood control: жду {retry_after} секунд перед перезапуском поллинга")
+                await asyncio.sleep(retry_after + 1)
+                continue
+            # Иные ошибки — логируем и перезапускаем через 5 секунд
+            log.exception(f"Ошибка поллинга: {e}. Перезапуск через 5 сек...")
+            await asyncio.sleep(5)
+            continue
+        break  # Нормальное завершение (KeyboardInterrupt и т.п.)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("👋 Бот остановлен пользователем")
+    except Exception as e:
+        log.exception("Критическая ошибка")
+        raise

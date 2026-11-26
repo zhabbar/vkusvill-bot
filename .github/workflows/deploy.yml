@@ -140,8 +140,16 @@ jobs:
               exit 1
             fi
 
-            if ! docker logs --since 2m vkusvill-bot 2>&1 | grep -q "начинаю поллинг"; then
-              echo "FATAL: бот не дошёл до поллинга"
+            echo "==> Check that polling actually started"
+            if ! docker logs --since 3m vkusvill-bot 2>&1 | grep -qiE "поллинг|polling"; then
+              echo "FATAL: бот не дошёл до поллинга (в образе мог оказаться не тот bot.py)"
+              docker logs --tail 80 vkusvill-bot || true
+              exit 1
+            fi
+
+            echo "==> Check for unhandled exceptions"
+            if docker logs --since 3m vkusvill-bot 2>&1 | grep -q "Traceback"; then
+              echo "FATAL: в логах Traceback"
               docker logs --tail 80 vkusvill-bot || true
               exit 1
             fi
