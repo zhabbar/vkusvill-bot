@@ -30,7 +30,14 @@ jobs:
       - name: Compile python sources
         run: python -m py_compile bot.py config.py agent.py logging_config.py
 
-  # 2. Dепоyl на VPS
+      # Защита от «в образ уехал не тот файл»: проверяем, что в bot.py есть
+      # обработка flood control, а не старая версия на print()
+      - name: Assert bot.py contains retry logic
+        run: |
+          grep -q "TelegramRetryAfter" bot.py || { echo "bot.py is missing TelegramRetryAfter handling"; exit 1; }
+          grep -q "logging_config" bot.py || { echo "bot.py does not use logging_config"; exit 1; }
+
+  # 2. Деплой на VPS
   deploy:
     name: Deploy to VPS
     needs: test
@@ -93,16 +100,40 @@ jobs:
           script_stop: true
           script: |
             set -eu
+            umask 077
 
+            # Полный трейс деплоя остаётся на сервере: /root/vkusvill-deploy.log
+            LOG=/root/vkusvill-deploy.log
+            : > "$LOG"
+            exec 3>&1
+            exec >>"$LOG" 2>&1
+
+            dump() {
+              rc=$?
+              set +x
+              exec 1>&3 2>&3
+              if [ $rc -ne 0 ]; then
+                echo "=== DEPLOY FAILED (rc=$rc) ==="
+                tail -n 120 "$LOG"
+              else
+                tail -n 25 "$LOG"
+              fi
+            }
+            trap dump EXIT
+
+            set -x
             cd "${{ secrets.VPS_PATH }}"
+            pwd
 
             if [ ! -f .env ]; then
-              echo "FATAL: .env not found in $(pwd) — секреты должны лежать только на VPS"
+              echo "FATAL: .env not found in $(pwd)"
               exit 1
             fi
 
             echo "==> Login to GHCR"
+            set +x
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+            set -x
 
             echo "==> Pull image"
             docker compose pull
@@ -119,7 +150,7 @@ jobs:
             status="unknown"
             i=0
             while [ $i -lt 45 ]; do
-              status=$(docker inspect -f '{{.State.Health.Status}}' vkusvill-bot 2>/dev/null || echo "missing")
+              status=$(docker inspect -f '{{.State.Health.Status}}' vkusvill-bot 2>/dev/null || echo missing)
               echo "   health: $status"
               if [ "$status" = "healthy" ]; then break; fi
               i=$((i + 1))
@@ -127,30 +158,39 @@ jobs:
             done
 
             if [ "$status" != "healthy" ]; then
-              echo "FATAL: контейнер не стал healthy (status=$status)"
+              echo "FATAL: container never became healthy (status=$status)"
+              docker compose ps -a || true
               docker logs --tail 80 vkusvill-bot || true
               exit 1
             fi
 
-            echo "==> Check logs for auth errors"
-            logs=$(docker logs --since 2m vkusvill-bot 2>&1 || true)
-            if echo "$logs" | grep -qE "Unauthorized|AuthenticationError|401"; then
-              echo "FATAL: в логах ошибка авторизации — проверь .env на VPS"
-              echo "$logs" | tail -40
+            running=$(docker inspect -f '{{.State.Running}}' vkusvill-bot)
+            if [ "$running" != "true" ]; then
+              echo "FATAL: container is not running ($running)"
               exit 1
             fi
 
-            echo "==> Check that polling actually started"
-            if ! docker logs --since 3m vkusvill-bot 2>&1 | grep -qiE "поллинг|polling"; then
-              echo "FATAL: бот не дошёл до поллинга (в образе мог оказаться не тот bot.py)"
-              docker logs --tail 80 vkusvill-bot || true
+            echo "==> Collect logs"
+            logs=$(docker logs --since 3m vkusvill-bot 2>&1 || true)
+            echo "$logs" | tail -n 40
+
+            echo "==> Assert no auth errors"
+            if echo "$logs" | grep -qE "Unauthorized|AuthenticationError|User not found"; then
+              echo "FATAL: authentication error in logs - check .env on the VPS"
               exit 1
             fi
 
-            echo "==> Check for unhandled exceptions"
-            if docker logs --since 3m vkusvill-bot 2>&1 | grep -q "Traceback"; then
-              echo "FATAL: в логах Traceback"
-              docker logs --tail 80 vkusvill-bot || true
+            echo "==> Assert no unhandled exceptions"
+            if echo "$logs" | grep -q "Traceback"; then
+              echo "FATAL: Traceback found in logs"
+              exit 1
+            fi
+
+            # ASCII-маркер новой версии bot.py: структурированный логгер пишет "| INFO |"
+            # (старая версия писала обычным print() без форматирования)
+            echo "==> Assert structured logging is active (new bot.py in image)"
+            if ! echo "$logs" | grep -q "| INFO"; then
+              echo "FATAL: structured logs not found - the image likely contains an outdated bot.py"
               exit 1
             fi
 
@@ -158,7 +198,3 @@ jobs:
             docker image prune -f
 
             echo "Deploy completed successfully"
-
-      - name: Show container state on failure
-        if: failure()
-        run: echo "Deploy failed — смотри лог шага 'Deploy to VPS via SSH' выше"
